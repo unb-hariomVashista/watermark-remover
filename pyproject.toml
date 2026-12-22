@@ -20,3 +20,6 @@ ai = [
 
 [project.scripts]
 remove-watermark = "watermark_remover.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["watermark_remover*"]

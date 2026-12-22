@@ -517,19 +517,21 @@ def inpaint_gemini(
     yy, xx = np.mgrid[y0:y1, x0:x1]
     lum = 0.299 * crop[:, :, 0] + 0.587 * crop[:, :, 1] + 0.114 * crop[:, :, 2]
     gy, gx = np.gradient(lum)
+    # Exclude bright white pixels (> 205) so white embroidery/stripes do not pull R outward
+    gate = (lum < 205.0).astype(np.float32)
 
     # Sub-window refinement of (cx, cy, r, power) for exact boundary alignment
-    best_geom = (-1e9, cx0, cy0, float(r0), 0.70)
-    dr_list = (-2, -1, 0, 1, 2) if r0 < 35 else (-4, -2, 0, 2, 4)
+    best_geom = (-1e9, cx0, cy0, float(r0), 0.68)
+    dr_list = (-2, -1, 0, 1, 2) if r0 < 35 else (-3, -1, 0, 1, 3)
     for c_x in (cx0 - 1, cx0, cx0 + 1):
         for c_y in (cy0 - 1, cy0, cy0 + 1):
             for dr in dr_list:
                 r = float(max(6, r0 + dr))
-                for p in (0.65, 0.70, 0.75):
+                for p in (0.64, 0.68, 0.72):
                     s = build_gemini_star_shape(yy, xx, float(c_x), float(c_y), r, p, feather=1.0)
                     sy, sx = np.gradient(s)
                     snorm = float(np.sqrt(np.sum(sx * sx + sy * sy))) + 1e-6
-                    dot = float(np.sum(gx * sx + gy * sy)) / snorm
+                    dot = float(np.sum((gx * sx + gy * sy) * gate)) / snorm
                     if dot > best_geom[0]:
                         best_geom = (dot, c_x, c_y, r, p)
 
@@ -539,8 +541,8 @@ def inpaint_gemini(
     dx = np.abs(xx - rx_c) / r_opt
     dy = np.abs(yy - ry_c) / r_opt
     dist = (dx ** p_opt) + (dy ** p_opt)
-    in_band = (dist >= 0.60) & (dist <= 0.90)
-    out_band = (dist >= 1.12) & (dist <= 1.42)
+    in_band = (dist >= 0.45) & (dist <= 0.88)
+    out_band = (dist >= 1.12) & (dist <= 1.50)
     ang = np.arctan2(yy - ry_c, xx - rx_c)
     ests = []
     for k in range(24):
@@ -549,30 +551,44 @@ def inpaint_gemini(
         si, so = in_band & sec, out_band & sec
         if np.sum(si) >= 3 and np.sum(so) >= 3:
             px_in, px_out = crop[si], crop[so]
-            if float(np.std(px_in)) < 38.0 and float(np.std(px_out)) < 38.0:
+            if float(np.std(px_in)) < 40.0 and float(np.std(px_out)) < 40.0:
                 m_in = np.median(px_in, axis=0)
                 m_out = np.median(px_out, axis=0)
                 denom = 255.0 - m_out
-                if np.all(denom > 45.0):
+                if np.all(denom > 40.0):
                     val = float(np.median((m_in - m_out) / denom))
-                    if 0.18 <= val <= 0.45:
+                    if 0.18 <= val <= 0.50:
                         ests.append(val)
-    alpha = float(np.clip(np.median(ests), 0.28, 0.40)) if ests else 0.36
+    alpha = float(np.clip(np.median(ests), 0.28, 0.45)) if ests else 0.38
 
-    s = build_gemini_star_shape(yy, xx, float(rx_c), float(ry_c), r_opt, p_opt, feather=1.0)
-    sy, sx = np.gradient(s)
+    s0 = build_gemini_star_shape(yy, xx, float(rx_c), float(ry_c), r_opt, p_opt, feather=1.0)
+    if r_opt >= 40:
+        blur_rad = r_opt / 32.0
+        s = (
+            np.asarray(
+                Image.fromarray((s0 * 255.0).astype(np.uint8), mode="L").filter(
+                    ImageFilter.GaussianBlur(blur_rad)
+                ),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
+    else:
+        s = s0
     a_map = (alpha * s)[:, :, None]
     rec_rgb = np.clip((crop - a_map * 255.0) / np.maximum(1.0 - a_map, 0.15), 0.0, 255.0)
 
-    # Gentle anti-aliasing blend strictly on the 1px transition rim
-    rim = (s > 0.04) & (s < 0.84)
-    if np.any(rim):
-        blurred = np.asarray(
-            Image.fromarray(rec_rgb.astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.75)),
-            dtype=np.float32,
-        )
-        rim_w = np.clip(np.hypot(sx, sy) * 1.35, 0.0, 0.65) * rim
-        rec_rgb = rim_w[:, :, None] * blurred + (1.0 - rim_w[:, :, None]) * rec_rgb
+    # Gentle anti-aliasing blend strictly on the 1px transition rim for small stars
+    if r_opt < 40:
+        sy, sx = np.gradient(s)
+        rim = (s > 0.04) & (s < 0.84)
+        if np.any(rim):
+            blurred = np.asarray(
+                Image.fromarray(rec_rgb.astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.7)),
+                dtype=np.float32,
+            )
+            rim_w = np.clip(np.hypot(sx, sy) * 1.25, 0.0, 0.6) * rim
+            rec_rgb = rim_w[:, :, None] * blurred + (1.0 - rim_w[:, :, None]) * rec_rgb
 
     out = image.copy()
     out[y0:y1, x0:x1, :3] = np.clip(rec_rgb, 0, 255).astype(np.uint8)

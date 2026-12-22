@@ -1,6 +1,26 @@
-# Watermark Remover CLI
+# Watermark Remover CLI & Agent Skill
 
-A lightweight, fast CLI and batch watermark removal tool built with Python, NumPy, and Pillow — no heavy AI model downloads required.
+A lightweight, fast CLI, batch watermark remover, and coding-agent skill built with Python, NumPy, and Pillow — no heavy AI model downloads required.
+
+## Install as an Agent Skill
+
+Install directly from GitHub for **Antigravity** or **Claude Code**:
+
+```bash
+# Antigravity (global across all workspaces)
+git clone git@github.com:unb-hariomVashista/watermark-remover.git ~/.gemini/config/skills/watermark-remover
+
+# Claude Code (global across all projects)
+git clone git@github.com:unb-hariomVashista/watermark-remover.git ~/.claude/skills/watermark-remover
+
+# Or via Skills CLI (installs from .agents/skills/watermark-remover)
+npx skills add unb-hariomVashista/watermark-remover
+```
+
+*(Ensure `numpy` and `pillow` are installed on the machine: `pip install numpy pillow`.)*
+
+Once installed, ask your agent naturally—for example:
+> "Remove the watermarks from the images in the `photos/` folder."
 
 ## Setup
 
