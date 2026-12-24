@@ -351,7 +351,11 @@ def _tune_alpha_scale(
 
     best_k = 1.0
     best_dot = dot_unit
-    candidates_k = (0.85, 0.90, 0.95, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30, 1.35, 1.40, 1.45, 1.50, 1.55, 1.65)
+    candidates_k = (
+        0.85, 0.90, 0.95, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30, 1.35, 1.40,
+        1.45, 1.50, 1.55, 1.60, 1.65, 1.70, 1.75, 1.80, 1.85, 1.90, 1.95,
+        2.00, 2.05, 2.10, 2.15, 2.20,
+    )
     for k in candidates_k:
         ak = np.clip(sub_alpha * k, 0.0, 0.92)
         rec = _invert_alpha(patch_bgr, ak, sub_color)
@@ -397,14 +401,21 @@ def remove_sparkle(
 
     # 1. Evaluate calibrated unscaled + proportionally scaled ROI anchors.
     candidates: list[tuple[np.ndarray, np.ndarray]] = []
+    seen_sizes: set[int] = set()
     if h >= alpha.shape[0] and w >= alpha.shape[1]:
         candidates.append((alpha, color))
+        seen_sizes.add(alpha.shape[0])
     if ref_dims is not None:
         ref_w, ref_h = ref_dims
-        scale = min(w / float(ref_w), h / float(ref_h))
-        scaled_size = int(round(alpha.shape[0] * scale))
-        if abs(scale - 1.0) > 0.03 and 24 <= scaled_size <= min(h, w):
-            candidates.append(_resize_patch(alpha, color, scaled_size, scaled_size))
+        for scale in (min(w / float(ref_w), h / float(ref_h)), h / float(ref_h)):
+            scaled_size = int(round(alpha.shape[0] * scale))
+            if (
+                abs(scale - 1.0) > 0.03
+                and 24 <= scaled_size <= min(h, w)
+                and scaled_size not in seen_sizes
+            ):
+                candidates.append(_resize_patch(alpha, color, scaled_size, scaled_size))
+                seen_sizes.add(scaled_size)
 
     best_match: tuple[float, float, int, int, np.ndarray, np.ndarray] | None = None
     for cand_alpha, cand_color in candidates:
@@ -477,21 +488,51 @@ def remove_sparkle(
     _, _, ay0, ax0, sub_alpha, sub_color = best_match
     patch = image_bgr[ay0 : ay0 + sub_alpha.shape[0], ax0 : ax0 + sub_alpha.shape[1], :3]
     k = _tune_alpha_scale(patch, sub_alpha, sub_color)
-    eff_alpha = np.clip(sub_alpha * k, 0.0, 0.92).astype(np.float32) if k != 1.0 else sub_alpha
-    recovered = _invert_alpha(patch, eff_alpha, sub_color)
+    if k != 1.0:
+        high_mask = sub_alpha > float(sub_alpha.max()) * 0.7
+        if np.any(high_mask):
+            peak_c = np.median(sub_color[high_mask], axis=0)
+            eff_color = np.where(
+                sub_alpha[..., None] > ALPHA_THRESHOLD,
+                np.maximum(sub_color, peak_c[None, None, :]),
+                sub_color,
+            ).astype(np.float32)
+        else:
+            eff_color = sub_color
+        a_max = max(float(sub_alpha.max()), 1e-6)
+        s_norm = np.clip(sub_alpha / a_max, 0.0, 1.0)
+        gamma = 0.7 if k > 1.15 else 1.0
+        eff_alpha = np.where(
+            sub_alpha > ALPHA_THRESHOLD,
+            np.clip((s_norm ** gamma) * a_max * k, 0.0, 0.92),
+            0.0,
+        ).astype(np.float32)
+    else:
+        eff_color = sub_color
+        eff_alpha = sub_alpha
 
-    if dering:
-        steep_rim = (eff_alpha > 0.04) & (eff_alpha < 0.35)
-        if np.any(steep_rim):
-            filtered = cv2.bilateralFilter(recovered.astype(np.float32), d=5, sigmaColor=18.0, sigmaSpace=2.0)
-            recovered = np.where(steep_rim[..., None], filtered, recovered)
+    recovered = _invert_alpha(patch, eff_alpha, eff_color)
 
     active = eff_alpha > ALPHA_THRESHOLD
-    cleaned_patch = np.where(
-        active[..., None],
-        np.clip(np.rint(recovered), 0.0, 255.0).astype(np.uint8),
-        patch,
-    )
+    rec_u8 = np.clip(np.rint(recovered), 0.0, 255.0).astype(np.uint8)
+    if dering:
+        active_u8 = active.astype(np.uint8)
+        if k > 1.15:
+            ksz = 7 if sub_alpha.shape[0] >= 72 else 5
+        else:
+            ksz = 5 if sub_alpha.shape[0] >= 72 else 3
+        kernel = np.ones((ksz, ksz), dtype=np.uint8)
+        outer = cv2.dilate(active_u8, kernel, iterations=1) > 0
+        inner = cv2.erode(active_u8, kernel, iterations=1) > 0
+        rim = outer & (~inner)
+        if np.any(rim):
+            radius = 2.5 if ksz == 7 else (2.0 if ksz == 5 else 1.5)
+            rec_u8 = cv2.inpaint(rec_u8, (rim.astype(np.uint8) * 255), radius, cv2.INPAINT_TELEA)
+        write_mask = outer
+    else:
+        write_mask = active
+
+    cleaned_patch = np.where(write_mask[..., None], rec_u8, patch)
 
     out = image_bgr.copy()
     out[ay0 : ay0 + sub_alpha.shape[0], ax0 : ax0 + sub_alpha.shape[1], :3] = cleaned_patch
